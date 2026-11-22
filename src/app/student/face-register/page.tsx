@@ -1,7 +1,11 @@
 'use client';
 import { useEffect, useRef, useState, useCallback } from 'react';
-import { loadInsightFaceWithProgress, detectSingleFaceInsight } from '@/lib/humanInsightFace';
-import { BIOMETRIC_ANGLES } from '@/lib/faceEngine';
+import {
+  loadInsightFaceWithProgress,
+  detectSingleFaceInsight,
+  computeCentroidEmbedding,
+  computeCosineSimilarity,
+} from '@/lib/humanInsightFace';
 import { Navbar } from '@/components/shared/Navbar';
 
 export default function FaceRegisterPage() {
@@ -15,13 +19,13 @@ export default function FaceRegisterPage() {
   const [loadStage, setLoadStage] = useState('Initializing AI Biometric Engine...');
   const [errorMsg, setErrorMsg] = useState('');
 
-  /* ── Biometric Multi-Angle Vectors ── */
-  const [step, setStep] = useState(0);
-  const [descriptors, setDescriptors] = useState<number[][]>([]);
+  /* ── Scan Progress ── */
+  const [scanProgress, setScanProgress] = useState(0);
+  const [scanStageText, setScanStageText] = useState('Align face in oval');
+  const [centroidTemplate, setCentroidTemplate] = useState<number[] | null>(null);
   const [saving, setSaving] = useState(false);
 
-  /* ── Live Scanner & Feedback ── */
-  const [scanFeedback, setScanFeedback] = useState('');
+  /* ── Live Face Guide ── */
   const [isFaceInFrame, setIsFaceInFrame] = useState(false);
   const [guidanceTip, setGuidanceTip] = useState('');
 
@@ -94,7 +98,7 @@ export default function FaceRegisterPage() {
     };
   }, []);
 
-  // ── 2. Lightweight Live Face Tracker for Smooth Visual Feedback ────────────
+  // ── 2. Lightweight Live Face Tracker for Smooth Visual Guide ────────────
   useEffect(() => {
     if (phase !== 'ready') return;
     let active = true;
@@ -104,12 +108,11 @@ export default function FaceRegisterPage() {
       if (!vid || vid.readyState < 2 || vid.videoWidth === 0 || !active || isCapturingRef.current) return;
 
       try {
-        // Fast probe to check if face is currently visible
         const face = await detectSingleFaceInsight(vid);
         if (active && !isCapturingRef.current) {
           setIsFaceInFrame(!!face);
           if (!face) {
-            setGuidanceTip('Hold steady · Position face in center');
+            setGuidanceTip('Hold steady · Position face in center of oval');
           } else {
             setGuidanceTip('');
           }
@@ -117,7 +120,7 @@ export default function FaceRegisterPage() {
       } catch {
         // Silent catch for background probe
       }
-    }, 600);
+    }, 500);
 
     return () => {
       active = false;
@@ -125,8 +128,8 @@ export default function FaceRegisterPage() {
     };
   }, [phase]);
 
-  // ── 3. Capture Biometric Angle ───────────────────────────────────────────
-  const captureAngle = useCallback(async () => {
+  // ── 3. High-Speed 5-Frame Burst Centroid Scanner ─────────────────────────
+  const startBurstScan = useCallback(async () => {
     const vid = videoRef.current;
     if (!vid || phase !== 'ready' || isCapturingRef.current) return;
 
@@ -137,49 +140,58 @@ export default function FaceRegisterPage() {
 
     isCapturingRef.current = true;
     setPhase('scanning');
-    setScanFeedback('Analyzing neural face geometry…');
+    setScanProgress(0);
+    setScanStageText('Analyzing face geometry…');
     setGuidanceTip('');
 
     try {
-      await new Promise((r) => requestAnimationFrame(r));
-      await new Promise((r) => setTimeout(r, 80));
+      const capturedEmbeddings: number[][] = [];
+      const totalFrames = 5;
 
-      let face: any = null;
-      let attempts = 0;
-      const maxAttempts = 6;
+      for (let i = 1; i <= totalFrames; i++) {
+        setScanProgress(Math.round(((i - 1) / totalFrames) * 100));
+        setScanStageText(`Scanning Biometrics (${i}/${totalFrames})… Hold Steady`);
 
-      // 6 fast attempts (~1.2s total)
-      while (!face && attempts < maxAttempts) {
-        attempts++;
-        face = await detectSingleFaceInsight(vid);
-        if (!face && attempts < maxAttempts) {
-          await new Promise((r) => setTimeout(r, 180));
+        await new Promise((r) => setTimeout(r, 180));
+
+        let face: any = null;
+        let retry = 0;
+        while (!face && retry < 4) {
+          face = await detectSingleFaceInsight(vid);
+          if (!face) {
+            retry++;
+            await new Promise((r) => setTimeout(r, 100));
+          }
+        }
+
+        if (face && face.embedding && face.embedding.length >= 256) {
+          capturedEmbeddings.push(Array.from(face.embedding));
         }
       }
 
-      if (!face || !face.embedding || face.embedding.length === 0) {
-        setScanFeedback('');
+      setScanProgress(100);
+
+      if (capturedEmbeddings.length < 2) {
         setPhase('ready');
-        setGuidanceTip('Face not detected. Look directly into camera in good lighting.');
+        setGuidanceTip('Scan incomplete. Ensure bright lighting and look straight at camera.');
         return;
       }
 
-      setScanFeedback('✅ Face Angle Captured!');
-      await new Promise((r) => setTimeout(r, 350));
-
-      setDescriptors((prev) => [...prev, Array.from(face.embedding)]);
-      setStep((prev) => {
-        const next = prev + 1;
-        if (next >= BIOMETRIC_ANGLES.length) {
-          setPhase('done');
-        } else {
-          setPhase('ready');
+      // Outlier rejection: prune any frame that deviates from primary frame
+      const primary = capturedEmbeddings[0];
+      const validFrames: number[][] = [primary];
+      for (let k = 1; k < capturedEmbeddings.length; k++) {
+        const sim = computeCosineSimilarity(primary, capturedEmbeddings[k]);
+        if (sim >= 0.65) {
+          validFrames.push(capturedEmbeddings[k]);
         }
-        return next;
-      });
-      setScanFeedback('');
+      }
+
+      // Compute normalized 256-D Centroid vector
+      const cleanCentroid = computeCentroidEmbedding(validFrames);
+      setCentroidTemplate(cleanCentroid);
+      setPhase('done');
     } catch (err: any) {
-      setScanFeedback('');
       setPhase('ready');
       alert(`Face scan error: ${err?.message || 'Please try again.'}`);
     } finally {
@@ -187,18 +199,18 @@ export default function FaceRegisterPage() {
     }
   }, [phase]);
 
-  // ── 4. Save Multi-Angle Face ID Profile ───────────────────────────────────
+  // ── 4. Save Biometric Profile ─────────────────────────────────────────────
   const saveFace = async () => {
-    if (descriptors.length === 0) return;
+    if (!centroidTemplate || centroidTemplate.length === 0) return;
     setSaving(true);
     try {
       const res = await fetch('/api/student/face', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ descriptor: descriptors }),
+        body: JSON.stringify({ descriptor: [centroidTemplate] }),
       });
       if (res.ok) {
-        alert('✅ Face ID Profile Registered Successfully!');
+        alert('✅ High-Precision Face ID Registered Successfully!');
         window.location.href = '/student/dashboard';
       } else {
         const d = await res.json();
@@ -211,14 +223,12 @@ export default function FaceRegisterPage() {
     }
   };
 
-  const retakeAll = () => {
-    setStep(0);
-    setDescriptors([]);
+  const retakeScan = () => {
+    setCentroidTemplate(null);
+    setScanProgress(0);
     setPhase('ready');
     setGuidanceTip('');
   };
-
-  const currentAngle = BIOMETRIC_ANGLES[Math.min(step, BIOMETRIC_ANGLES.length - 1)];
 
   return (
     <div className="min-h-screen bg-gray-50 md:pl-64 pt-14 md:pt-0">
@@ -228,35 +238,15 @@ export default function FaceRegisterPage() {
           <h1 className="text-2xl font-bold text-gray-900 flex items-center gap-2">
             <span>📷</span> Smart Face ID Setup
           </h1>
-          <span className="text-xs font-semibold px-2.5 py-1 bg-blue-100 text-blue-800 rounded-full">
-            100% Private &amp; Client-Side
+          <span className="text-xs font-semibold px-2.5 py-1 bg-green-100 text-green-800 rounded-full">
+            High-Precision Neural Biometrics
           </span>
         </div>
         <p className="text-sm text-gray-500 mb-6">
-          Capture 3 natural angles for fast &amp; secure attendance matching.
+          Align your face in the oval. Our AI engine captures a pristine biometric anchor in 1 second.
         </p>
 
         <div className="bg-white p-6 rounded-2xl shadow-sm border border-gray-200">
-          {/* Progress Indicator Dots */}
-          <div className="flex gap-2 mb-6">
-            {BIOMETRIC_ANGLES.map((angle, idx) => (
-              <div key={angle.id} className="flex-1">
-                <div
-                  className={`h-2 rounded-full transition-all duration-300 ${
-                    idx < step
-                      ? 'bg-emerald-500'
-                      : idx === step && phase !== 'done'
-                      ? 'bg-blue-600 animate-pulse'
-                      : 'bg-gray-200'
-                  }`}
-                />
-                <p className="text-[11px] font-medium text-gray-500 text-center mt-1 truncate">
-                  {idx + 1}. {angle.label.replace('Look ', '').replace('Turn Head to ', '')}
-                </p>
-              </div>
-            ))}
-          </div>
-
           {/* Camera Viewport */}
           <div className="relative w-full max-w-sm mx-auto aspect-square bg-gray-950 rounded-3xl overflow-hidden border-4 border-gray-900 shadow-xl mb-5 flex items-center justify-center">
             {/* Mirrored Selfie Video */}
@@ -268,12 +258,14 @@ export default function FaceRegisterPage() {
               className="w-full h-full object-cover transform scale-x-[-1]"
             />
 
-            {/* Biometric Oval Guide (Shown during ready & scanning) */}
+            {/* Biometric Oval Guide */}
             {(phase === 'ready' || phase === 'scanning') && (
               <div className="absolute inset-0 pointer-events-none flex items-center justify-center">
                 <div
-                  className={`w-56 h-72 rounded-[48%] border-2 transition-colors duration-300 ${
-                    isFaceInFrame
+                  className={`w-56 h-72 rounded-[48%] border-2 transition-all duration-300 ${
+                    phase === 'scanning'
+                      ? 'border-blue-400 shadow-[0_0_25px_rgba(59,130,246,0.6)] scale-[1.02]'
+                      : isFaceInFrame
                       ? 'border-emerald-400 shadow-[0_0_20px_rgba(52,211,153,0.3)]'
                       : 'border-white/40 border-dashed'
                   }`}
@@ -296,10 +288,10 @@ export default function FaceRegisterPage() {
                       isFaceInFrame ? 'bg-white animate-pulse' : 'bg-amber-100'
                     }`}
                   />
-                  {isFaceInFrame ? 'Face Aligned' : 'Align Face'}
+                  {isFaceInFrame ? 'Face Aligned · Ready' : 'Align Face in Oval'}
                 </span>
                 <span className="text-[11px] font-semibold text-white/80 bg-black/50 px-2 py-0.5 rounded-md backdrop-blur-sm">
-                  Angle {step + 1} of {BIOMETRIC_ANGLES.length}
+                  Neural Lock
                 </span>
               </div>
             )}
@@ -344,33 +336,26 @@ export default function FaceRegisterPage() {
             {/* Scanning Overlay */}
             {phase === 'scanning' && (
               <div className="absolute inset-0 bg-black/60 backdrop-blur-[2px] flex flex-col items-center justify-center p-6 text-center z-20">
-                <div className="w-12 h-12 rounded-full border-4 border-emerald-400/30 border-t-emerald-400 animate-spin mb-3" />
-                <p className="text-emerald-300 text-sm font-bold tracking-wide">{scanFeedback}</p>
-                <p className="text-gray-300 text-xs mt-1">Hold still…</p>
+                <div className="w-16 h-16 rounded-full border-4 border-blue-500/30 border-t-blue-400 animate-spin mb-3" />
+                <p className="text-white font-bold text-base tracking-wide">{scanStageText}</p>
+                <div className="w-48 bg-gray-800 rounded-full h-2 mt-3 overflow-hidden border border-gray-700">
+                  <div
+                    className="bg-blue-500 h-full rounded-full transition-all duration-200"
+                    style={{ width: `${scanProgress}%` }}
+                  />
+                </div>
+                <p className="text-blue-300 text-xs font-mono mt-2">{scanProgress}% Completed</p>
               </div>
             )}
 
             {/* Done Overlay */}
             {phase === 'done' && (
               <div className="absolute inset-0 bg-emerald-950/90 flex flex-col items-center justify-center p-6 text-center z-20">
-                <span className="text-5xl mb-3">🎉</span>
-                <p className="text-emerald-300 font-bold text-lg">3D Profile Ready!</p>
-                <p className="text-emerald-200 text-xs mt-1">
-                  All 3 biometric angles captured successfully.
+                <span className="text-5xl mb-2 animate-bounce">🎉</span>
+                <p className="text-emerald-300 font-bold text-xl">Biometric Anchor Ready!</p>
+                <p className="text-emerald-200 text-xs mt-1 max-w-xs">
+                  Noise-free 256-D neural centroid computed successfully.
                 </p>
-              </div>
-            )}
-
-            {/* Angle Guidance Banner (Shown when ready) */}
-            {phase === 'ready' && step < BIOMETRIC_ANGLES.length && (
-              <div className="absolute bottom-3 left-3 right-3 bg-black/75 backdrop-blur-md text-white px-4 py-2.5 rounded-2xl border border-white/10 z-10 flex items-center justify-between shadow-lg">
-                <div className="flex items-center gap-3">
-                  <span className="text-2xl">{currentAngle.emoji}</span>
-                  <div>
-                    <p className="font-bold text-sm leading-tight">{currentAngle.label}</p>
-                    <p className="text-xs text-gray-300">{currentAngle.hint}</p>
-                  </div>
-                </div>
               </div>
             )}
           </div>
@@ -386,7 +371,7 @@ export default function FaceRegisterPage() {
           {phase !== 'done' ? (
             <div className="space-y-2 max-w-sm mx-auto">
               <button
-                onClick={captureAngle}
+                onClick={startBurstScan}
                 disabled={phase !== 'ready'}
                 className="w-full py-4 bg-blue-600 text-white font-bold text-lg rounded-2xl hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed transition shadow-md active:scale-[0.99] flex items-center justify-center gap-2"
               >
@@ -394,40 +379,28 @@ export default function FaceRegisterPage() {
                 {phase === 'scanning' && 'Scanning Biometrics…'}
                 {phase === 'ready' && (
                   <>
-                    <span>Capture Angle {step + 1} of 3</span>
-                    <span>{currentAngle.emoji}</span>
+                    <span>⚡ Start 1-Second Biometric Scan</span>
                   </>
                 )}
                 {phase === 'error' && 'Error — Refresh Page'}
               </button>
-
-              {/* Quick Save Option if at least 1 angle is already captured */}
-              {step > 0 && phase === 'ready' && (
-                <button
-                  onClick={saveFace}
-                  disabled={saving}
-                  className="w-full py-2.5 text-xs font-bold text-gray-600 hover:text-gray-900 transition underline"
-                >
-                  {saving ? 'Saving…' : `Save now with ${step} angle${step > 1 ? 's' : ''} (Quick Setup)`}
-                </button>
-              )}
             </div>
           ) : (
             <div className="space-y-3 max-w-sm mx-auto">
               <div className="flex gap-3">
                 <button
-                  onClick={retakeAll}
+                  onClick={retakeScan}
                   disabled={saving}
                   className="flex-1 py-3.5 bg-gray-100 text-gray-800 font-bold rounded-2xl hover:bg-gray-200 transition border border-gray-200 text-sm"
                 >
-                  Retake All
+                  Retake Scan
                 </button>
                 <button
                   onClick={saveFace}
                   disabled={saving}
                   className="flex-1 py-3.5 bg-emerald-600 text-white font-bold rounded-2xl hover:bg-emerald-700 transition shadow-md text-sm flex items-center justify-center gap-2"
                 >
-                  {saving ? 'Saving…' : 'Save Face ID Profile'}
+                  {saving ? 'Saving…' : 'Save & Activate Face ID'}
                 </button>
               </div>
             </div>

@@ -1,6 +1,10 @@
 import { useState, useRef, useEffect } from 'react';
-import { loadInsightFaceWithProgress, detectSingleFaceInsight } from '@/lib/humanInsightFace';
-import { BIOMETRIC_ANGLES as ANGLES } from '@/lib/faceEngine';
+import {
+  loadInsightFaceWithProgress,
+  detectSingleFaceInsight,
+  computeCentroidEmbedding,
+  computeCosineSimilarity,
+} from '@/lib/humanInsightFace';
 
 export function EditStudentModal({ student, onClose, onSaved }: { student: any, onClose: () => void, onSaved: () => void }) {
   const [name, setName] = useState(student.name || '');
@@ -12,11 +16,11 @@ export function EditStudentModal({ student, onClose, onSaved }: { student: any, 
   const [saving, setSaving] = useState(false);
   const [mode, setMode] = useState<'details'|'face'>('details');
   const [faceMsg, setFaceMsg] = useState('');
+  const [isScanning, setIsScanning] = useState(false);
   
   const videoRef = useRef<HTMLVideoElement>(null);
   const [stream, setStream] = useState<MediaStream | null>(null);
   
-  const [step, setStep] = useState(0);
   const [descriptors, setDescriptors] = useState<number[][]>([]);
 
   const saveDetails = async () => {
@@ -56,35 +60,62 @@ export function EditStudentModal({ student, onClose, onSaved }: { student: any, 
     }
   };
   
-  const captureAngle = async () => {
+  const startBurstScan = async () => {
     if (!videoRef.current) return;
     if (videoRef.current.readyState < 2 || videoRef.current.videoWidth === 0) {
       alert("Camera stream is initializing. Please wait a moment.");
       return;
     }
-    setFaceMsg('Scanning Face Geometry...');
+    setIsScanning(true);
+    setFaceMsg('Scanning Face Geometry… Hold Steady');
     try {
-      let face: any = null;
-      let attempts = 0;
-      while (!face && attempts < 6) {
-        attempts++;
-        face = await detectSingleFaceInsight(videoRef.current);
-        if (!face) await new Promise(r => setTimeout(r, 300));
+      const captured: number[][] = [];
+      const totalFrames = 5;
+
+      for (let i = 1; i <= totalFrames; i++) {
+        setFaceMsg(`Scanning Biometrics (${i}/${totalFrames})… Hold Steady`);
+        await new Promise(r => setTimeout(r, 180));
+
+        let face: any = null;
+        let retry = 0;
+        while (!face && retry < 4) {
+          face = await detectSingleFaceInsight(videoRef.current);
+          if (!face) {
+            retry++;
+            await new Promise(r => setTimeout(r, 100));
+          }
+        }
+
+        if (face && face.embedding && face.embedding.length >= 256) {
+          captured.push(Array.from(face.embedding));
+        }
       }
-      if (!face || !face.embedding || face.embedding.length === 0) {
-        alert('No face detected! Please ensure good lighting and face camera directly.');
+
+      if (captured.length < 2) {
+        alert('Face scan incomplete. Please ensure good lighting and face camera directly.');
         return;
       }
-      setDescriptors(prev => [...prev, Array.from(face.embedding)]);
-      setStep(s => s + 1);
+
+      // Filter outliers
+      const primary = captured[0];
+      const valid = [primary];
+      for (let k = 1; k < captured.length; k++) {
+        const sim = computeCosineSimilarity(primary, captured[k]);
+        if (sim >= 0.65) valid.push(captured[k]);
+      }
+
+      const centroid = computeCentroidEmbedding(valid);
+      setDescriptors([centroid]);
     } catch (e: any) {
       alert(e?.message || 'Error during face detection');
     } finally {
+      setIsScanning(false);
       setFaceMsg('');
     }
   };
   
   const saveFace = async () => {
+    if (descriptors.length === 0) return;
     setSaving(true);
     const res = await fetch('/api/teacher/students/face', {
       method: 'POST',
@@ -93,7 +124,7 @@ export function EditStudentModal({ student, onClose, onSaved }: { student: any, 
     });
     setSaving(false);
     if (res.ok) {
-      alert('3D Face ID mapped successfully!');
+      alert('High-Precision Biometric Face ID mapped successfully!');
       stopCamera();
       onSaved();
       onClose();
@@ -184,7 +215,7 @@ export function EditStudentModal({ student, onClose, onSaved }: { student: any, 
           ) : (
             <div className="text-center">
               <div className="flex justify-between mb-4">
-                <h3 className="font-bold text-gray-900">3D Face Mapping</h3>
+                <h3 className="font-bold text-gray-900">Neural Face ID</h3>
                 <button onClick={resetFace} disabled={saving} className="text-sm font-bold text-red-600 hover:text-red-800">Reset & Delete</button>
               </div>
               
@@ -198,17 +229,16 @@ export function EditStudentModal({ student, onClose, onSaved }: { student: any, 
                 </div>
               </div>
               
-              {step < ANGLES.length ? (
+              {descriptors.length === 0 ? (
                 <div>
-                  <h3 className="text-lg font-bold text-gray-900">{ANGLES[step].emoji} {ANGLES[step].label}</h3>
-                  <p className="text-sm font-bold text-gray-800 mb-4">Angle {step + 1} of {ANGLES.length}</p>
-                  <button onClick={captureAngle} disabled={!!faceMsg} className="w-full py-3 bg-blue-600 text-white rounded-xl font-medium">Capture Angle</button>
+                  <p className="text-sm text-gray-600 mb-3">Align face in the oval and click below to run high-speed biometric scan.</p>
+                  <button onClick={startBurstScan} disabled={isScanning || !!faceMsg} className="w-full py-3 bg-blue-600 text-white rounded-xl font-bold hover:bg-blue-700 transition">⚡ Start 1-Second Face Scan</button>
                 </div>
               ) : (
                 <div>
-                  <h3 className="text-lg font-bold text-green-600 mb-4">✅ All {ANGLES.length} Angles Captured</h3>
-                  <button onClick={saveFace} disabled={saving} className="w-full py-3 bg-green-600 text-white rounded-xl font-medium">{saving?'Saving...':'Save Face ID'}</button>
-                  <button onClick={() => { setStep(0); setDescriptors([]); }} className="w-full py-3 mt-2 bg-gray-100 text-gray-800 rounded-xl font-medium">Retake</button>
+                  <h3 className="text-lg font-bold text-green-600 mb-4">✅ Biometric Template Ready</h3>
+                  <button onClick={saveFace} disabled={saving} className="w-full py-3 bg-green-600 text-white rounded-xl font-bold hover:bg-green-700 transition">{saving?'Saving...':'Save Face ID'}</button>
+                  <button onClick={() => setDescriptors([])} className="w-full py-3 mt-2 bg-gray-100 text-gray-800 rounded-xl font-medium">Retake Scan</button>
                 </div>
               )}
             </div>

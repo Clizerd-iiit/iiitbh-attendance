@@ -1,6 +1,12 @@
 "use client";
 import { useEffect, useRef, useState } from 'react';
-import { loadInsightFaceWithProgress, detectAllFacesInsight, matchInsightDescriptor } from '@/lib/humanInsightFace';
+import {
+  loadInsightFaceWithProgress,
+  detectAllFacesInsight,
+  cleanAndCentroidDescriptor,
+  match1ToN,
+  Match1ToNResult
+} from '@/lib/humanInsightFace';
 
 interface KioskModeProps {
   subjectId: string;
@@ -10,17 +16,58 @@ interface KioskModeProps {
   students: { id: string; name: string; roll_no?: string }[];
 }
 
-function getDescriptorDim(descriptor: any): number {
-  if (!descriptor) return 0;
-  if (Array.isArray(descriptor) && Array.isArray(descriptor[0])) return descriptor[0].length;
-  if (Array.isArray(descriptor)) return descriptor.length;
-  return 0;
+interface EnrolledTemplate {
+  id: string;
+  name: string;
+  roll_no?: string;
+  template: number[];
 }
 
 interface BoxDrawItem {
   box: { x: number; y: number; width: number; height: number };
   label: string;
   color: string;
+}
+
+/**
+ * Web Audio API synthesized positive attendance chime (No external MP3 file needed)
+ */
+function playAttendanceChime() {
+  try {
+    const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    if (ctx.state === 'suspended') {
+      ctx.resume().catch(() => {});
+    }
+    const now = ctx.currentTime;
+
+    const osc1 = ctx.createOscillator();
+    const osc2 = ctx.createOscillator();
+    const gainNode = ctx.createGain();
+
+    osc1.type = 'sine';
+    osc1.frequency.setValueAtTime(587.33, now); // D5
+    osc1.frequency.exponentialRampToValueAtTime(880.00, now + 0.12); // A5
+
+    osc2.type = 'sine';
+    osc2.frequency.setValueAtTime(880.00, now); // A5
+    osc2.frequency.exponentialRampToValueAtTime(1174.66, now + 0.14); // D6
+
+    gainNode.gain.setValueAtTime(0.18, now);
+    gainNode.gain.exponentialRampToValueAtTime(0.001, now + 0.38);
+
+    osc1.connect(gainNode);
+    osc2.connect(gainNode);
+    gainNode.connect(ctx.destination);
+
+    osc1.start(now);
+    osc2.start(now);
+    osc1.stop(now + 0.38);
+    osc2.stop(now + 0.38);
+  } catch {
+    // Audio is non-blocking enhancement
+  }
 }
 
 function drawInsightBox(
@@ -52,7 +99,7 @@ function drawInsightBox(
   const padding = 8;
   const labelBg = color === '#22c55e' 
     ? 'rgba(22, 101, 52, 0.95)' 
-    : color === '#eab308' 
+    : color === '#eab308' || color === '#f59e0b'
       ? 'rgba(161, 98, 7, 0.95)' 
       : 'rgba(153, 27, 27, 0.95)';
   const labelY = box.y - 28 > 0 ? box.y - 28 : box.y + box.height + 4;
@@ -79,6 +126,8 @@ export function KioskMode({ subjectId, onClose, onMark, markedMap, students }: K
   const markedRef = useRef(markedMap);
   useEffect(() => { markedRef.current = markedMap; }, [markedMap]);
 
+  // Clean Centroid templates of enrolled students
+  const enrolledTemplatesRef = useRef<EnrolledTemplate[]>([]);
   // Multi-frame temporal consistency map (studentId -> consecutive hit count)
   const consecutiveHitsRef = useRef<Record<string, number>>({});
   // Pending mark lockout set
@@ -122,28 +171,44 @@ export function KioskMode({ subjectId, onClose, onMark, markedMap, students }: K
           }
         });
 
-        const enrolledStudents = Object.entries(infoMap).map(([id, info]) => ({
+        const rawEnrolled = Object.entries(infoMap).map(([id, info]) => ({
           id,
           name: info.name,
           roll_no: info.roll_no,
           descriptor: info.descriptor,
         }));
 
-        if (enrolledStudents.length === 0) {
+        if (rawEnrolled.length === 0) {
           setStatus('error');
           setMsg('No students have registered their Face ID yet! Ask students to set up Face ID.');
           return;
         }
 
-        // Categorize enrolled students into Neural Biometrics (>= 256)
-        const enrolledNeural = enrolledStudents.filter(s => getDescriptorDim(s.descriptor) >= 256);
-        const legacyStudents = enrolledStudents.filter(s => getDescriptorDim(s.descriptor) < 256);
-        setEnrolledCount(enrolledNeural.length);
-        setLegacyCount(legacyStudents.length);
+        // Clean and convert all stored descriptors to unit-normalized Centroid Templates
+        const templates: EnrolledTemplate[] = [];
+        let legacyNum = 0;
 
-        if (enrolledNeural.length === 0) {
+        for (const s of rawEnrolled) {
+          const clean = cleanAndCentroidDescriptor(s.descriptor);
+          if (clean && clean.length >= 256) {
+            templates.push({
+              id: s.id,
+              name: s.name,
+              roll_no: s.roll_no,
+              template: clean,
+            });
+          } else if (s.descriptor) {
+            legacyNum++;
+          }
+        }
+
+        enrolledTemplatesRef.current = templates;
+        setEnrolledCount(templates.length);
+        setLegacyCount(legacyNum);
+
+        if (templates.length === 0) {
           setStatus('error');
-          setMsg(`Notice: All ${legacyStudents.length} registered student(s) in this class have legacy face data (128-D). Please update their Face ID via "Edit Student" or have them update in their student portal to enable AI Biometric recognition.`);
+          setMsg(`Notice: All ${legacyNum} registered student(s) in this class have legacy face data. Please update their Face ID via "Edit Student" or have them update in their student portal to enable AI Biometric recognition.`);
           return;
         }
 
@@ -239,44 +304,29 @@ export function KioskMode({ subjectId, onClose, onMark, markedMap, students }: K
               return;
             }
 
+            const templates = enrolledTemplatesRef.current;
             const currentMatchedIds = new Set<string>();
             const newlyMarkedNames: string[] = [];
             const markPromises: Promise<void>[] = [];
             const nextBoxes: BoxDrawItem[] = [];
 
             for (const det of detections) {
-              let bestMatch: any = null;
-              let topSim = -1;
-              let secondSim = -1;
-
-              for (const s of enrolledNeural) {
-                const match = matchInsightDescriptor(det.embedding, s.descriptor, 0.52);
-                if (match.similarity > topSim) {
-                  secondSim = topSim;
-                  topSim = match.similarity;
-                  bestMatch = { student: s, similarity: match.similarity, confidence: match.confidence };
-                } else if (match.similarity > secondSim) {
-                  secondSim = match.similarity;
-                }
-              }
+              const match: Match1ToNResult = match1ToN(det.embedding, templates, 0.68, 0.08);
 
               let labelText = 'Unregistered Face';
               let boxColor = '#ef4444'; // Red default
 
-              // Robust Matching Threshold: Cosine similarity >= 52% with disambiguation guard
-              const isMatch = bestMatch && topSim >= 0.52 && (topSim >= 0.60 || secondSim < 0 || (topSim - secondSim >= 0.03));
-
-              if (isMatch) {
-                const sId = bestMatch.student.id;
+              if (match.status === 'CONFIRMED' && match.bestStudent) {
+                const sId = match.bestStudent.id;
+                const sName = match.bestStudent.name || 'Student';
+                const rollStr = match.bestStudent.roll_no ? ` (${match.bestStudent.roll_no})` : '';
                 currentMatchedIds.add(sId);
+
                 const hits = (consecutiveHitsRef.current[sId] || 0) + 1;
                 consecutiveHitsRef.current[sId] = hits;
 
-                const sName = bestMatch.student.name || 'Student';
-                const rollStr = bestMatch.student.roll_no ? ` (${bestMatch.student.roll_no})` : '';
-
-                if (hits >= 2) {
-                  labelText = `${sName} ${bestMatch.confidence}% ✓`;
+                if (hits >= 3) {
+                  labelText = `${sName} ${match.confidence}% ✓`;
                   boxColor = '#22c55e'; // Green confirmed
 
                   if (markedRef.current[sId] !== 'P' && !pendingMarkRef.current.has(sId)) {
@@ -284,11 +334,21 @@ export function KioskMode({ subjectId, onClose, onMark, markedMap, students }: K
                     pendingMarkRef.current.add(sId);
                     markPromises.push(onMark(sId));
                     newlyMarkedNames.push(`${sName}${rollStr}`);
+                    playAttendanceChime();
                   }
-                } else {
-                  labelText = `${sName} Verifying…`;
+                } else if (hits === 2) {
+                  labelText = `${sName} Verifying… [66%]`;
                   boxColor = '#eab308'; // Amber verifying
+                } else {
+                  labelText = `${sName} Identifying… [33%]`;
+                  boxColor = '#eab308'; // Amber identifying
                 }
+              } else if (match.status === 'AMBIGUOUS') {
+                labelText = 'Verifying Identity… Hold Steady';
+                boxColor = '#f59e0b'; // Amber ambiguous
+              } else {
+                labelText = 'Unregistered Face';
+                boxColor = '#ef4444'; // Red
               }
 
               nextBoxes.push({ box: det.box, label: labelText, color: boxColor });
