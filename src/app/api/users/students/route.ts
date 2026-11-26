@@ -50,12 +50,25 @@ export async function GET(req: NextRequest) {
   if (error) return NextResponse.json({ error: error.message }, { status: 500 });
 
   const now = Date.now();
-  const withStatus = (data as unknown as UserRow[]).map(u => ({
-    ...u,
-    is_online: u.last_seen_at
-      ? now - new Date(u.last_seen_at).getTime() < ONLINE_MS
-      : false,
-  })).sort((a, b) => {
+  const withStatus = (data as unknown as any[]).map(u => {
+    // SECURITY: Strictly strip raw 256-D biometric vectors from directory output
+    const safeSignupInfo = u.signup_info ? {
+      branch: u.signup_info.branch,
+      group: u.signup_info.group,
+      sub_group: u.signup_info.sub_group,
+      section: u.signup_info.section,
+      has_face_id: !!u.signup_info.face_descriptor,
+    } : null;
+
+    return {
+      ...u,
+      signup_info: safeSignupInfo,
+      has_face_id: !!u.signup_info?.face_descriptor,
+      is_online: u.last_seen_at
+        ? now - new Date(u.last_seen_at).getTime() < ONLINE_MS
+        : false,
+    };
+  }).sort((a, b) => {
     if (a.is_online && !b.is_online) return -1;
     if (!a.is_online && b.is_online) return 1;
     return a.name.localeCompare(b.name);

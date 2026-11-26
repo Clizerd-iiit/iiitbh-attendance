@@ -17,6 +17,14 @@ export async function GET(req: NextRequest) {
   const classId = searchParams.get('class_id');
   if (!subjectId || !date) return NextResponse.json({ error: 'Missing params' }, { status: 400 });
 
+  if (session.user.role === 'teacher') {
+    const { data: sub } = await supabaseAdmin.from('subjects')
+      .select('teacher_ids').eq('id', subjectId).single();
+    if (!sub?.teacher_ids?.includes(session.user.userId)) {
+      return NextResponse.json({ error: 'Forbidden: You do not teach this subject' }, { status: 403 });
+    }
+  }
+
   let targetClassId = classId;
   if (!targetClassId) {
     const { data: cls } = await supabaseAdmin.from('classes')
@@ -45,6 +53,14 @@ export async function POST(req: NextRequest) {
 
   if (!subject_id || !date || !attendance_map) 
     return NextResponse.json({ error: 'Missing required fields' }, { status: 400 });
+
+  if (session.user.role === 'teacher') {
+    const { data: sub } = await supabaseAdmin.from('subjects')
+      .select('teacher_ids').eq('id', subject_id).single();
+    if (!sub?.teacher_ids?.includes(session.user.userId)) {
+      return NextResponse.json({ error: 'Forbidden: You do not teach this subject' }, { status: 403 });
+    }
+  }
 
   // 1. Check if class exists for this date, if not create it.
   let clsQuery = supabaseAdmin.from('classes').select('id').eq('subject_id', subject_id).eq('date', date);

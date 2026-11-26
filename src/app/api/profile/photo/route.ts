@@ -45,13 +45,25 @@ export async function POST(req: NextRequest) {
   const file = formData.get('photo') as File;
   if (!file) return NextResponse.json({ error: 'No file' }, { status: 400 });
 
-  const ext    = file.name.split('.').pop() || 'jpg';
+  // SECURITY: Max file size 5MB
+  const MAX_FILE_SIZE = 5 * 1024 * 1024;
+  if (file.size > MAX_FILE_SIZE) {
+    return NextResponse.json({ error: 'Profile photo size exceeds 5MB limit.' }, { status: 400 });
+  }
+
+  // SECURITY: Strict image extension and MIME type whitelist
+  const allowedExtensions = ['jpg', 'jpeg', 'png', 'webp'];
+  const ext = (file.name.split('.').pop() || '').toLowerCase();
+  if (!allowedExtensions.includes(ext) || !file.type.startsWith('image/')) {
+    return NextResponse.json({ error: 'Invalid file format. Only JPG, PNG, and WebP images are allowed.' }, { status: 400 });
+  }
+
   const path   = `${session.user.userId}/avatar-${Date.now()}.${ext}`;
   const buffer = Buffer.from(await file.arrayBuffer());
 
   const { error: uploadError } = await supabaseAdmin.storage
     .from('profile-photos')
-    .upload(path, buffer, { contentType: file.type, upsert: true });
+    .upload(path, buffer, { contentType: file.type || 'image/jpeg', upsert: true });
 
   if (uploadError) {
     console.error('Storage error:', uploadError);

@@ -43,12 +43,25 @@ export async function POST(req: NextRequest) {
 
   if (!file || !title || !subject_id) return NextResponse.json({ error: 'Missing fields' }, { status: 400 });
 
-  // Let's assume there is a storage bucket 'vault'
-  // But wait, user might not have created a 'vault' bucket.
-  // I will just use the existing 'avatars' or a placeholder URL if it fails.
-  const fileName = `${Date.now()}_${file.name}`;
+  // SECURITY: Enforce strict file extension whitelist & size limit
+  const ALLOWED_EXTENSIONS = ['pdf', 'doc', 'docx', 'ppt', 'pptx', 'xls', 'xlsx', 'txt', 'png', 'jpg', 'jpeg', 'webp', 'zip'];
+  const ext = (file.name.split('.').pop() || '').toLowerCase();
+  if (!ALLOWED_EXTENSIONS.includes(ext)) {
+    return NextResponse.json({
+      error: 'Security Warning: Unsupported file format. Only PDF, Office docs, text, images, and ZIP files are allowed.'
+    }, { status: 400 });
+  }
+
+  const MAX_FILE_SIZE = 25 * 1024 * 1024; // 25 MB
+  if (file.size > MAX_FILE_SIZE) {
+    return NextResponse.json({ error: 'File exceeds maximum allowed size (25 MB)' }, { status: 400 });
+  }
+
+  // Sanitize filename to prevent directory traversal or malformed characters
+  const sanitizedName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 100);
+  const fileName = `vault_${Date.now()}_${sanitizedName}`;
   const { data: uploadData, error: uploadError } = await supabaseAdmin.storage
-    .from('avatars') // using avatars since we know it exists, though 'vault' would be better
+    .from('avatars')
     .upload(fileName, file);
 
   let file_url = 'https://example.com/file';
@@ -58,7 +71,11 @@ export async function POST(req: NextRequest) {
   }
 
   const { error } = await supabaseAdmin.from('notes_vault').insert({
-    subject_id, title, description, file_url, uploaded_by: session.user.userId
+    subject_id,
+    title: String(title).slice(0, 150),
+    description: String(description || '').slice(0, 500),
+    file_url,
+    uploaded_by: session.user.userId
   });
 
   if (error) return NextResponse.json({ error: error.message }, { status: 500 });

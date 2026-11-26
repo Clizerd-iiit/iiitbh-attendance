@@ -19,6 +19,14 @@ export async function GET(req: NextRequest) {
 
   if (!subjectId) return NextResponse.json({ error: 'subject_id required' }, { status: 400 });
 
+  if (session.user.role === 'teacher') {
+    const { data: sub } = await supabaseAdmin.from('subjects')
+      .select('teacher_ids').eq('id', subjectId).single();
+    if (!sub?.teacher_ids?.includes(session.user.userId)) {
+      return NextResponse.json({ error: 'Forbidden: You do not teach this subject' }, { status: 403 });
+    }
+  }
+
   // 1. Get all classes for this subject
   const { data: classes } = await supabaseAdmin.from('classes')
     .select('id, date').eq('subject_id', subjectId).order('date', { ascending: true });

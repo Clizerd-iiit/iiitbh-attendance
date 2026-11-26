@@ -23,6 +23,15 @@ export async function GET(req: NextRequest) {
 
   if (!cls) return NextResponse.json({ error: 'Class not found' }, { status: 404 });
 
+  if (session.user.role === 'teacher') {
+    const { data: sub } = await supabaseAdmin.from('subjects')
+      .select('teacher_ids, teacher_id').eq('id', cls.subject_id).single();
+    const isOwner = (sub?.teacher_ids && Array.isArray(sub.teacher_ids) && sub.teacher_ids.includes(session.user.userId)) || sub?.teacher_id === session.user.userId;
+    if (!isOwner) {
+      return NextResponse.json({ error: 'Forbidden: You do not teach this subject' }, { status: 403 });
+    }
+  }
+
   // If already closed
   if (cls.status === 'closed') {
     const { data } = await supabaseAdmin.from('attendance').select('student_id, status').eq('class_id', classId);

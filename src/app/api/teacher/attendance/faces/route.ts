@@ -13,6 +13,14 @@ export async function GET(req: NextRequest) {
   if (!subjectId) return NextResponse.json({ error: 'Missing subject_id' }, { status: 400 });
 
   let isAuthorized = ['teacher', 'superadmin'].includes(session.user.role as string);
+  if (session.user.role === 'teacher') {
+    const { data: sub } = await supabaseAdmin.from('subjects')
+      .select('teacher_ids').eq('id', subjectId).single();
+    if (!sub?.teacher_ids?.includes(session.user.userId)) {
+      isAuthorized = false;
+    }
+  }
+
   if (!isAuthorized && session.user.role === 'student') {
     const { hasActiveDelegationForSubject } = await import('@/lib/delegation');
     const studentId = (session.user.userId || (session.user as any).id) as string;
@@ -21,7 +29,7 @@ export async function GET(req: NextRequest) {
     }
   }
 
-  if (!isAuthorized) return NextResponse.json({ error: 'Unauthorized' }, { status: 403 });
+  if (!isAuthorized) return NextResponse.json({ error: 'Unauthorized: Access restricted to assigned teacher or delegated CR' }, { status: 403 });
 
   const { data: enrollments } = await supabaseAdmin.from('enrollments')
     .select('student_id').eq('subject_id', subjectId);

@@ -16,6 +16,13 @@ export async function GET() {
     .eq('id', session.user.userId).single();
 
   if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+
+  if (data?.signup_info) {
+    const safeSignup = { ...data.signup_info, has_face_id: !!data.signup_info.face_descriptor };
+    delete safeSignup.face_descriptor;
+    data.signup_info = safeSignup;
+  }
+
   return NextResponse.json({ profile: data });
 }
 
@@ -50,11 +57,16 @@ export async function PATCH(req: NextRequest) {
 
   // Teachers can also update student details
   if (['teacher','superadmin'].includes(session.user.role || '') && body.student_id) {
+    const { data: stu } = await supabaseAdmin.from('users').select('signup_info, role').eq('id', body.student_id).single();
+    if (!stu) return NextResponse.json({ error: 'Student not found' }, { status: 404 });
+    if (session.user.role === 'teacher' && stu.role !== 'student') {
+      return NextResponse.json({ error: 'Forbidden: Teachers can only edit students' }, { status: 403 });
+    }
+
     const teacherAllowed: Record<string, unknown> = {};
     if (body.name)    teacherAllowed.name    = body.name;
     if (body.roll_no) teacherAllowed.roll_no = body.roll_no;
     if (body.branch !== undefined || body.group !== undefined || body.sub_group !== undefined) {
-      const { data: stu } = await supabaseAdmin.from('users').select('signup_info').eq('id', body.student_id).single();
       const sInfo = { ...(stu?.signup_info || {}) };
       if (body.branch !== undefined) sInfo.branch = body.branch;
       if (body.group !== undefined) sInfo.group = body.group;

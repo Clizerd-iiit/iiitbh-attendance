@@ -17,26 +17,39 @@ export async function POST(req: NextRequest) {
   if (profession === 'teacher' && (!subjectName?.trim() || !subjectCode?.trim()))
     return NextResponse.json({ error: 'Subject name and code required' }, { status: 400 });
 
-  const role = profession === 'teacher' ? 'teacher' : 'student';
-  const signupInfo = profession === 'teacher'
-    ? { subject_name: subjectName, subject_code: subjectCode }
-    : { roll_no: rollNo, branch, section };
-
-  // Check if user is already verified & approved to prevent accidental demotion
+  // Fetch existing user to enforce RBAC and prevent privilege escalation
   const { data: existingUser } = await supabaseAdmin
     .from('users')
-    .select('id, is_verified, verification_status')
+    .select('id, role, profile_completed, is_verified, verification_status, signup_info')
     .eq('email', session.user.email)
     .single();
 
-  const isAlreadyApproved = existingUser?.verification_status === 'approved';
+  // If already a superadmin, protect the superadmin role unconditionally
+  let assignedRole = profession === 'teacher' ? 'teacher' : 'student';
+  if (existingUser?.role === 'superadmin') {
+    assignedRole = 'superadmin';
+  } else if (existingUser?.profile_completed) {
+    // If user already finished profile, do NOT permit changing roles (e.g. student -> teacher)
+    assignedRole = existingUser.role;
+  }
+
+  // Teachers require SuperAdmin manual verification
+  const isTeacherClaim = assignedRole === 'teacher';
+  const isAlreadyApprovedTeacher = existingUser?.role === 'teacher' && existingUser?.verification_status === 'approved';
+  
+  const currentSignupInfo = existingUser?.signup_info || {};
+  const newSignupData = profession === 'teacher'
+    ? { subject_name: subjectName, subject_code: subjectCode }
+    : { roll_no: rollNo, branch, section };
+  const mergedSignupInfo = { ...currentSignupInfo, ...newSignupData };
 
   const updates: Record<string, unknown> = {
-    name, role,
+    name,
+    role: assignedRole,
     profile_completed: true,
-    verification_status: isAlreadyApproved ? 'approved' : 'pending',
-    is_verified: isAlreadyApproved ? true : false,
-    signup_info: signupInfo,
+    verification_status: (isTeacherClaim && !isAlreadyApprovedTeacher) ? 'pending' : (existingUser?.verification_status || 'approved'),
+    is_verified: (isTeacherClaim && !isAlreadyApprovedTeacher) ? false : (existingUser?.is_verified ?? true),
+    signup_info: mergedSignupInfo,
     updated_at: new Date().toISOString(),
   };
 
@@ -58,7 +71,7 @@ export async function POST(req: NextRequest) {
     userId: session.user.userId!,
     action: 'PROFILE_SETUP',
     tableName: 'users',
-    newValue: { role, name, signup_info: signupInfo },
+    newValue: { role: assignedRole, name, signup_info: mergedSignupInfo },
   });
 
   return NextResponse.json({ success: true });

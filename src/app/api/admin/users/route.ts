@@ -83,12 +83,22 @@ export async function GET(req: NextRequest) {
 
     const { data, error } = await safeQuery;
     if (error) return NextResponse.json({ error: error.message }, { status: 500 });
-    return NextResponse.json({ users: data });
+    const sanitized = (data || []).map((u: any) => {
+      const safeSignup = u.signup_info ? { ...u.signup_info, has_face_id: !!u.signup_info.face_descriptor } : null;
+      if (safeSignup) delete safeSignup.face_descriptor;
+      return { ...u, signup_info: safeSignup, has_face_id: !!u.signup_info?.face_descriptor };
+    });
+    return NextResponse.json({ users: sanitized });
   }
 
   const { data, error } = await query;
   if (error) return NextResponse.json({ error: error.message }, { status: 500 });
-  return NextResponse.json({ users: data });
+  const sanitized = (data || []).map((u: any) => {
+    const safeSignup = u.signup_info ? { ...u.signup_info, has_face_id: !!u.signup_info.face_descriptor } : null;
+    if (safeSignup) delete safeSignup.face_descriptor;
+    return { ...u, signup_info: safeSignup, has_face_id: !!u.signup_info?.face_descriptor };
+  });
+  return NextResponse.json({ users: sanitized });
 }
 
 export async function POST(req: NextRequest) {
