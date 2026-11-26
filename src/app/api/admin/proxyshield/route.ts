@@ -3,6 +3,7 @@ import { getServerSession } from 'next-auth';
 import { authOptions } from '@/lib/auth';
 import { supabaseAdmin } from '@/lib/supabase';
 import { logAudit } from '@/lib/audit';
+import { getActiveJailedIps, unjailIp, updateFirewallConfig } from '@/lib/rate-limit';
 
 export const dynamic = 'force-dynamic';
 
@@ -42,19 +43,52 @@ export async function GET(req: NextRequest) {
       last_seen_at: s.last_seen_at,
     }));
 
-  // 2. Fetch latest proxy audit logs
+  // 2. Fetch latest proxy audit logs + security logs
   const { data: logs, error: logsErr } = await supabaseAdmin
     .from('audit_logs')
     .select('*')
-    .in('action', ['PROXY_ATTENDANCE_FLAGGED', 'STUDENT_SUSPENDED_PROXY_FRAUD', 'MULTI_ACCOUNT_DEVICE_PROXY_FLAGGED'])
+    .in('action', [
+      'PROXY_ATTENDANCE_FLAGGED',
+      'STUDENT_SUSPENDED_PROXY_FRAUD',
+      'MULTI_ACCOUNT_DEVICE_PROXY_FLAGGED',
+      'ADMIN_UPDATE_FIREWALL_CONFIG',
+      'ADMIN_UNJAIL_IP',
+      'SECURITY_RATE_LIMIT_BLOCKED',
+      'SECURITY_BOT_BLOCKED',
+      'SECURITY_GEO_BLOCKED'
+    ])
     .order('created_at', { ascending: false })
     .limit(100);
 
-  // 3. Compute stats
-  const totalIncidents = (logs || []).length;
+  // 3. Fetch active Firewall & Geo config
+  const { data: cfgRow } = await supabaseAdmin
+    .from('system_settings')
+    .select('value')
+    .eq('key', 'proxyshield_config')
+    .single();
+
+  let firewallConfig = {
+    bot_shield: true,
+    rate_limiting: true,
+    geo_mode: 'BLOCK_HIGH_RISK',
+    ip_blacklist: [] as string[],
+    ip_whitelist: [] as string[],
+  };
+
+  if (cfgRow?.value) {
+    try {
+      firewallConfig = { ...firewallConfig, ...JSON.parse(cfgRow.value) };
+    } catch {}
+  }
+  updateFirewallConfig(firewallConfig as any);
+
+  // 4. Compute stats
+  const totalIncidents = (logs || []).filter(l => l.action.includes('PROXY')).length;
   const level1Count = flaggedStudents.filter(s => s.warnings === 1 && !s.is_suspended).length;
   const level2Count = flaggedStudents.filter(s => s.warnings === 2 && !s.is_suspended).length;
   const suspendedCount = flaggedStudents.filter(s => s.is_suspended || s.warnings >= 3).length;
+
+  const jailedIps = getActiveJailedIps();
 
   return NextResponse.json({
     stats: {
@@ -63,9 +97,13 @@ export async function GET(req: NextRequest) {
       level2Count,
       suspendedCount,
       totalFlaggedStudents: flaggedStudents.length,
+      jailedIpsCount: jailedIps.length,
+      geoMode: firewallConfig.geo_mode,
     },
     flaggedStudents,
     logs: logs || [],
+    firewallConfig,
+    jailedIps,
   });
 }
 
@@ -76,9 +114,53 @@ export async function POST(req: NextRequest) {
   }
 
   const body = await req.json();
-  const { action, studentId, reason } = body;
+  const { action, studentId, reason, ip, config } = body;
   const adminId = session.user.userId || (session.user as any).id;
 
+  // ── Firewall Actions ───────────────────────────────────────────────────────
+  if (action === 'update_firewall_config') {
+    if (!config) return NextResponse.json({ error: 'Missing config payload' }, { status: 400 });
+
+    await supabaseAdmin
+      .from('system_settings')
+      .upsert({
+        key: 'proxyshield_config',
+        value: JSON.stringify(config),
+        updated_by: adminId,
+        updated_at: new Date().toISOString(),
+      });
+
+    updateFirewallConfig(config);
+
+    await logAudit({
+      userId: adminId,
+      action: 'ADMIN_UPDATE_FIREWALL_CONFIG',
+      tableName: 'system_settings',
+      recordId: 'proxyshield_config',
+      newValue: config,
+      ipAddress: req.headers.get('x-forwarded-for') || 'admin_action',
+    });
+
+    return NextResponse.json({ success: true, message: 'Firewall & Geo-Defense configuration updated successfully.' });
+  }
+
+  if (action === 'unjail_ip') {
+    if (!ip) return NextResponse.json({ error: 'Missing IP address' }, { status: 400 });
+    unjailIp(ip);
+
+    await logAudit({
+      userId: adminId,
+      action: 'ADMIN_UNJAIL_IP',
+      tableName: 'system_settings',
+      recordId: ip,
+      newValue: { unjailedIp: ip },
+      ipAddress: req.headers.get('x-forwarded-for') || 'admin_action',
+    });
+
+    return NextResponse.json({ success: true, message: `IP ${ip} has been unjailed.` });
+  }
+
+  // ── Student Proxy Management Actions ──────────────────────────────────────
   if (!action || !studentId) {
     return NextResponse.json({ error: 'Action and studentId are required' }, { status: 400 });
   }

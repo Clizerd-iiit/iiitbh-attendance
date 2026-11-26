@@ -1,5 +1,29 @@
 import { withAuth } from 'next-auth/middleware';
 import { NextRequest, NextResponse } from 'next/server';
+import {
+  getIp,
+  checkIpJail,
+  recordIpViolation,
+  detectBadBot,
+  detectExploitProbe,
+  getGeoCountry,
+  isGeoAllowed,
+  rateLimit,
+} from '@/lib/rate-limit';
+
+/**
+ * Injects hardened OWASP security headers into every response.
+ */
+function applySecurityHeaders(res: NextResponse): NextResponse {
+  res.headers.set('X-Frame-Options', 'SAMEORIGIN');
+  res.headers.set('X-Content-Type-Options', 'nosniff');
+  res.headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.headers.set('X-XSS-Protection', '1; mode=block');
+  res.headers.set('Permissions-Policy', 'camera=(self), geolocation=(self), microphone=()');
+  res.headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload');
+  res.headers.set('X-DNS-Prefetch-Control', 'on');
+  return res;
+}
 
 const authMiddleware = withAuth(
   function middleware(req) {
@@ -72,44 +96,110 @@ const authMiddleware = withAuth(
 
 export default async function middleware(req: NextRequest) {
   const pathname = req.nextUrl.pathname;
+  const clientIp = getIp(req);
 
-  // 1. Malicious Bot & Vulnerability Scanner Protection
-  const userAgent = (req.headers.get('user-agent') || '').toLowerCase();
-  const isMaliciousBot = [
-    'sqlmap', 'nikto', 'dirbuster', 'masscan', 'nmap', 'wprecon', 'havij', 'acunetix',
-    'nessus', 'zgrab', 'censys', 'gobuster', 'dirb', 'wfuzz', 'hydra'
-  ].some(bot => userAgent.includes(bot));
-
-  if (isMaliciousBot) {
-    return new NextResponse('Access Denied: Automated Scan Detected', { status: 403 });
+  // 1. IP Jail Check (Blocks persistent flooders, attackers, and manually blacklisted IPs)
+  const jail = checkIpJail(clientIp);
+  if (jail.isJailed) {
+    const res = new NextResponse(
+      JSON.stringify({
+        error: 'Too Many Requests: IP Restricted by ProxyShield',
+        message: `Your IP has been restricted (${jail.reason}). Please try again in ${jail.remainingSeconds}s.`,
+      }),
+      {
+        status: 429,
+        headers: {
+          'Content-Type': 'application/json',
+          'Retry-After': String(jail.remainingSeconds),
+        },
+      }
+    );
+    return applySecurityHeaders(res);
   }
 
-  // 2. Path Traversal & Exploit Probe Blocker
-  try {
-    const decodedUrl = decodeURIComponent(req.url).toLowerCase();
-    const isPathTraversalOrProbe = [
-      '..',
-      '%2e%2e',
-      '.env',
-      'wp-config',
-      'wp-admin',
-      'wp-login',
-      '/etc/passwd',
-      '/proc/',
-      '/.git/',
-      'phpinfo',
-      '<script',
-      '%3cscript'
-    ].some(pattern => decodedUrl.includes(pattern));
-
-    if (isPathTraversalOrProbe) {
-      return new NextResponse('Access Denied: Malicious Request Pattern Detected', { status: 400 });
-    }
-  } catch {
-    return new NextResponse('Access Denied: Malformed URL', { status: 400 });
+  // 2. Bad Bot & Automated Scraper Defense
+  const userAgent = req.headers.get('user-agent') || '';
+  const botCheck = detectBadBot(userAgent, pathname);
+  if (botCheck.isBlocked) {
+    recordIpViolation(clientIp, botCheck.reason || 'Bad Bot / Vulnerability Scanner');
+    const res = new NextResponse(
+      JSON.stringify({
+        error: 'Access Denied: Automated Scanner or Bot Detected',
+        reason: botCheck.reason,
+      }),
+      { status: 403, headers: { 'Content-Type': 'application/json' } }
+    );
+    return applySecurityHeaders(res);
   }
 
-  // 3. Cross-Origin Request Forgery (CSRF) Guard on Mutating API Requests
+  // 3. Path Traversal & Exploit Probe Blocker
+  const probeCheck = detectExploitProbe(req.url);
+  if (probeCheck.isMalicious) {
+    recordIpViolation(clientIp, `Exploit Probe: ${probeCheck.matchedPattern}`);
+    const res = new NextResponse(
+      JSON.stringify({
+        error: 'Access Denied: Malicious Request Pattern Detected',
+        pattern: probeCheck.matchedPattern,
+      }),
+      { status: 400, headers: { 'Content-Type': 'application/json' } }
+    );
+    return applySecurityHeaders(res);
+  }
+
+  // 4. Geo-Defense & Country Origin Shield
+  const country = getGeoCountry(req);
+  const geoCheck = isGeoAllowed(country);
+  if (!geoCheck.allowed) {
+    const res = new NextResponse(
+      JSON.stringify({
+        error: 'Access Denied: Geographic Security Policy',
+        reason: geoCheck.reason,
+      }),
+      { status: 403, headers: { 'Content-Type': 'application/json' } }
+    );
+    return applySecurityHeaders(res);
+  }
+
+  // 5. Multi-Tiered DDoS & Brute-Force Rate Limiting
+  let limit = 180; // default global requests/min
+  let category = 'GLOBAL';
+
+  if (pathname.startsWith('/api/attendance/mark')) {
+    limit = 15;
+    category = 'ATTENDANCE_MARK';
+  } else if (pathname.startsWith('/api/auth')) {
+    limit = 20;
+    category = 'AUTH';
+  } else if (pathname.startsWith('/api/student/face') || pathname.startsWith('/api/teacher/students/face')) {
+    limit = 15;
+    category = 'FACE_SYNC';
+  } else if (pathname.startsWith('/api/')) {
+    limit = 60;
+    category = 'API_GENERAL';
+  }
+
+  const isAllowed = rateLimit(`${category}:${clientIp}`, limit, 60000);
+  if (!isAllowed) {
+    const v = recordIpViolation(clientIp, `Rate Limit Exceeded on ${category}`);
+    const res = new NextResponse(
+      JSON.stringify({
+        error: 'Rate Limit Exceeded',
+        message: v.isNowJailed
+          ? 'Too many rapid requests. Your IP has been temporarily restricted for 10 minutes.'
+          : 'High request rate detected. Please wait a moment before trying again.',
+      }),
+      {
+        status: 429,
+        headers: {
+          'Content-Type': 'application/json',
+          'Retry-After': '60',
+        },
+      }
+    );
+    return applySecurityHeaders(res);
+  }
+
+  // 6. Cross-Origin Request Forgery (CSRF) Guard on Mutating API Requests
   if (
     pathname.startsWith('/api/') &&
     !pathname.startsWith('/api/auth') &&
@@ -121,28 +211,31 @@ export default async function middleware(req: NextRequest) {
         const originHost = new URL(origin).host;
         const requestHost = req.headers.get('host') || req.nextUrl.host;
         if (originHost !== requestHost) {
-          return new NextResponse(
+          const res = new NextResponse(
             JSON.stringify({ error: 'CSRF Protection: Cross-origin request rejected' }),
             { status: 403, headers: { 'Content-Type': 'application/json' } }
           );
+          return applySecurityHeaders(res);
         }
       } catch {
-        return new NextResponse('Invalid Origin Header', { status: 400 });
+        const res = new NextResponse('Invalid Origin Header', { status: 400 });
+        return applySecurityHeaders(res);
       }
     }
   }
 
-  // 4. Portal routes require NextAuth session authentication
+  // 7. Portal routes require NextAuth session authentication
   const isProtectedPortal = [
     '/student', '/teacher', '/admin', '/profile', '/pending-verification', '/directory'
   ].some(prefix => pathname.startsWith(prefix));
 
   if (isProtectedPortal) {
-    return (authMiddleware as any)(req);
+    const authRes = await (authMiddleware as any)(req);
+    return applySecurityHeaders(authRes || NextResponse.next());
   }
 
-  // Public routes, homepage, API handlers, and unmatched routes (404) pass through directly
-  return NextResponse.next();
+  // 8. Public routes, homepage, API handlers, and unmatched routes
+  return applySecurityHeaders(NextResponse.next());
 }
 
 export const config = {
