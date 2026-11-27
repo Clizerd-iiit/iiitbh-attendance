@@ -112,16 +112,18 @@ export function validateCoordinates(lat?: number, lon?: number, accuracy?: numbe
  * Anti-Proxy Device Sharing Check:
  * Detects if a single physical device/browser is being used by multiple different student accounts
  * to mark attendance in the same class session.
+ * Backed by both local fast cache AND persistent Supabase audit_logs to work seamlessly across Serverless Lambdas.
  */
-export function trackDeviceAttendance(
+export async function trackDeviceAttendance(
   classId: string,
   deviceFingerprint: string,
   studentId: string
-): { isProxyDetected: boolean; otherStudentsCount: number } {
+): Promise<{ isProxyDetected: boolean; otherStudentsCount: number }> {
   if (!deviceFingerprint || !classId || !studentId) {
     return { isProxyDetected: false, otherStudentsCount: 0 };
   }
 
+  // 1. Fast in-memory check (for requests hitting the same warm container)
   let classMap = classDeviceMap.get(classId);
   if (!classMap) {
     classMap = new Map();
@@ -134,14 +136,35 @@ export function trackDeviceAttendance(
     classMap.set(deviceFingerprint, studentsOnDevice);
   }
 
-  // If another student already marked attendance from this same device in this class session
-  const isProxyDetected = studentsOnDevice.size > 0 && !studentsOnDevice.has(studentId);
-
+  const localProxy = studentsOnDevice.size > 0 && !studentsOnDevice.has(studentId);
   studentsOnDevice.add(studentId);
 
+  // 2. Persistent distributed check in Supabase audit_logs (cross-serverless verification)
+  try {
+    const { data: dbLogs } = await supabaseAdmin
+      .from('audit_logs')
+      .select('user_id')
+      .eq('action', 'MARK_ATTENDANCE')
+      .filter('new_value->>class_id', 'eq', classId)
+      .filter('new_value->>device_token', 'eq', deviceFingerprint)
+      .limit(10);
+
+    const otherStudents = (dbLogs || []).filter(l => l.user_id && l.user_id !== studentId);
+    if (otherStudents.length > 0 || localProxy) {
+      return {
+        isProxyDetected: true,
+        otherStudentsCount: Math.max(otherStudents.length, localProxy ? studentsOnDevice.size - 1 : 1),
+      };
+    }
+  } catch {
+    if (localProxy) {
+      return { isProxyDetected: true, otherStudentsCount: studentsOnDevice.size - 1 };
+    }
+  }
+
   return {
-    isProxyDetected,
-    otherStudentsCount: isProxyDetected ? studentsOnDevice.size - 1 : 0
+    isProxyDetected: false,
+    otherStudentsCount: 0,
   };
 }
 

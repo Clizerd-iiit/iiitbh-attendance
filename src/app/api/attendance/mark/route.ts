@@ -132,7 +132,7 @@ export async function POST(req: NextRequest) {
   let proxyWarningMessage = '';
 
   if (!canManageAttendance && (method === 'qr' || method === 'otp')) {
-    const devCheck = trackDeviceAttendance(classId, deviceToken, targetStudentId);
+    const devCheck = await trackDeviceAttendance(classId, deviceToken, targetStudentId);
     if (devCheck.isProxyDetected) {
       proxyDetected = true;
       const currentWarnings = Number(studentUser?.signup_info?.proxy_warnings || 0);
@@ -348,7 +348,7 @@ export async function POST(req: NextRequest) {
     if (session.user.role !== 'superadmin') {
       await logAudit({ userId: session.user.userId!, action: 'UPDATE_ATTENDANCE',
         tableName: 'attendance', recordId: existing.id,
-        oldValue: { status: existing.status }, newValue: { status: markStatus },
+        oldValue: { status: existing.status }, newValue: { status: markStatus, class_id: classId, device_token: deviceToken },
         ipAddress: req.headers.get('x-forwarded-for') || 'unknown' });
     }
   } else {
@@ -358,7 +358,7 @@ export async function POST(req: NextRequest) {
     if (session.user.role !== 'superadmin') {
       await logAudit({ userId: session.user.userId!, action: 'MARK_ATTENDANCE',
         tableName: 'attendance', recordId: newRecord?.id,
-        newValue: { status: markStatus, method },
+        newValue: { status: markStatus, method, class_id: classId, device_token: deviceToken },
         ipAddress: req.headers.get('x-forwarded-for') || 'unknown' });
     }
   }
