@@ -259,17 +259,40 @@ export function detectExploitProbe(url: string): { isMalicious: boolean; matched
   return { isMalicious: false };
 }
 
+export interface FirewallConfig {
+  geo_mode: 'ALLOW_ALL' | 'BLOCK_HIGH_RISK' | 'INDIA_ONLY';
+  ip_blacklist: string[];
+  ip_whitelist: string[];
+  bot_shield?: boolean;
+  rate_limiting?: boolean;
+}
+
+let cachedFirewallConfig: FirewallConfig = {
+  geo_mode: 'BLOCK_HIGH_RISK',
+  ip_blacklist: [],
+  ip_whitelist: [],
+  bot_shield: true,
+  rate_limiting: true,
+};
+let lastFirewallSync = 0;
+const FIREWALL_SYNC_INTERVAL_MS = 15_000; // 15s cache TTL
+
 /**
- * Extracts normalized ISO 2-letter country code from cloud edge headers.
+ * Extracts normalized ISO 2-letter country code from cloud edge headers or NextRequest geo.
  */
 export function getGeoCountry(req: Request | NextRequest): string {
+  const nextReq = req as NextRequest;
+  if ((nextReq as any)?.geo?.country && typeof (nextReq as any).geo.country === 'string' && (nextReq as any).geo.country.length === 2) {
+    return (nextReq as any).geo.country.toUpperCase();
+  }
+
   const vercelCountry = req.headers.get('x-vercel-ip-country');
   if (vercelCountry && vercelCountry.length === 2) return vercelCountry.toUpperCase();
 
   const cfCountry = req.headers.get('cf-ipcountry');
   if (cfCountry && cfCountry.length === 2) return cfCountry.toUpperCase();
 
-  const geoCountry = req.headers.get('x-country') || req.headers.get('x-geo-country');
+  const geoCountry = req.headers.get('x-country') || req.headers.get('x-geo-country') || req.headers.get('x-real-ip-country');
   if (geoCountry && geoCountry.length === 2) return geoCountry.toUpperCase();
 
   return 'UNKNOWN';
@@ -281,11 +304,15 @@ export function getGeoCountry(req: Request | NextRequest): string {
 export function isGeoAllowed(country: string, mode: 'ALLOW_ALL' | 'BLOCK_HIGH_RISK' | 'INDIA_ONLY' = activeGeoMode): { allowed: boolean; reason?: string } {
   if (mode === 'ALLOW_ALL') return { allowed: true };
 
-  // Local development / private intranet / unknown headers allowed by default to prevent false blocks
-  if (country === 'UNKNOWN' || country === 'LOCAL' || country === 'XX') return { allowed: true };
+  // Local development / private intranet
+  if (country === 'LOCAL') return { allowed: true };
 
   if (mode === 'INDIA_ONLY') {
     if (country === 'IN') return { allowed: true };
+    // Allow local development on localhost
+    if ((country === 'UNKNOWN' || country === 'XX') && process.env.NODE_ENV !== 'production') {
+      return { allowed: true };
+    }
     return { allowed: false, reason: `Access restricted: Campus portal is in India-Only mode (Origin: ${country})` };
   }
 
@@ -309,4 +336,62 @@ export function updateFirewallConfig(config: {
   if (config.geo_mode) activeGeoMode = config.geo_mode;
   if (Array.isArray(config.ip_blacklist)) activeBlacklist = new Set(config.ip_blacklist);
   if (Array.isArray(config.ip_whitelist)) activeWhitelist = new Set(config.ip_whitelist);
+  cachedFirewallConfig = {
+    ...cachedFirewallConfig,
+    geo_mode: config.geo_mode || cachedFirewallConfig.geo_mode,
+    ip_blacklist: Array.isArray(config.ip_blacklist) ? config.ip_blacklist : cachedFirewallConfig.ip_blacklist,
+    ip_whitelist: Array.isArray(config.ip_whitelist) ? config.ip_whitelist : cachedFirewallConfig.ip_whitelist,
+  };
+  lastFirewallSync = Date.now();
+}
+
+/**
+ * Synchronizes firewall configuration from Supabase REST directly into Edge Middleware.
+ * Caches in memory for 15 seconds to ensure zero latency impact on requests.
+ */
+export async function syncFirewallConfig(): Promise<FirewallConfig> {
+  const now = Date.now();
+  if (now - lastFirewallSync < FIREWALL_SYNC_INTERVAL_MS && cachedFirewallConfig.geo_mode) {
+    return cachedFirewallConfig;
+  }
+
+  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!supabaseUrl || !serviceKey) {
+    return cachedFirewallConfig;
+  }
+
+  try {
+    const res = await fetch(`${supabaseUrl}/rest/v1/system_settings?key=eq.proxyshield_config&select=value`, {
+      headers: {
+        apikey: serviceKey,
+        Authorization: `Bearer ${serviceKey}`,
+      },
+      signal: AbortSignal.timeout(1200),
+      cache: 'no-store',
+    });
+
+    if (res.ok) {
+      const rows = await res.json();
+      if (Array.isArray(rows) && rows[0]?.value) {
+        const parsed = typeof rows[0].value === 'string' ? JSON.parse(rows[0].value) : rows[0].value;
+        if (parsed.geo_mode) activeGeoMode = parsed.geo_mode;
+        if (Array.isArray(parsed.ip_blacklist)) activeBlacklist = new Set(parsed.ip_blacklist);
+        if (Array.isArray(parsed.ip_whitelist)) activeWhitelist = new Set(parsed.ip_whitelist);
+
+        cachedFirewallConfig = {
+          geo_mode: parsed.geo_mode || 'BLOCK_HIGH_RISK',
+          ip_blacklist: Array.isArray(parsed.ip_blacklist) ? parsed.ip_blacklist : [],
+          ip_whitelist: Array.isArray(parsed.ip_whitelist) ? parsed.ip_whitelist : [],
+          bot_shield: parsed.bot_shield !== false,
+          rate_limiting: parsed.rate_limiting !== false,
+        };
+        lastFirewallSync = now;
+      }
+    }
+  } catch {
+    // Non-blocking fallback to cached config
+  }
+
+  return cachedFirewallConfig;
 }

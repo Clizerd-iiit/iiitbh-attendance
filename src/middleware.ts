@@ -9,6 +9,7 @@ import {
   getGeoCountry,
   isGeoAllowed,
   rateLimit,
+  syncFirewallConfig,
 } from '@/lib/rate-limit';
 
 /**
@@ -98,66 +99,120 @@ export default async function middleware(req: NextRequest) {
   const pathname = req.nextUrl.pathname;
   const clientIp = getIp(req);
 
-  // 1. IP Jail Check (Blocks persistent flooders, attackers, and manually blacklisted IPs)
-  const jail = checkIpJail(clientIp);
-  if (jail.isJailed) {
-    const res = new NextResponse(
-      JSON.stringify({
-        error: 'Too Many Requests: IP Restricted by ProxyShield',
-        message: `Your IP has been restricted (${jail.reason}). Please try again in ${jail.remainingSeconds}s.`,
-      }),
-      {
-        status: 429,
-        headers: {
-          'Content-Type': 'application/json',
-          'Retry-After': String(jail.remainingSeconds),
-        },
+  // Sync dynamic firewall & geo-defense config from Supabase (cached for 15s)
+  const firewallCfg = await syncFirewallConfig();
+  const isWhitelisted = firewallCfg.ip_whitelist.includes(clientIp);
+
+  if (!isWhitelisted) {
+    // 0. Explicit IP Blacklist
+    if (firewallCfg.ip_blacklist.includes(clientIp)) {
+      const res = new NextResponse(
+        JSON.stringify({ error: 'Access Denied: IP address blacklisted by administrator' }),
+        { status: 403, headers: { 'Content-Type': 'application/json' } }
+      );
+      return applySecurityHeaders(res);
+    }
+
+    // 1. IP Jail Check (Blocks persistent flooders, attackers, and manually blacklisted IPs)
+    const jail = checkIpJail(clientIp);
+    if (jail.isJailed) {
+      const res = new NextResponse(
+        JSON.stringify({
+          error: 'Too Many Requests: IP Restricted by ProxyShield',
+          message: `Your IP has been restricted (${jail.reason}). Please try again in ${jail.remainingSeconds}s.`,
+        }),
+        {
+          status: 429,
+          headers: {
+            'Content-Type': 'application/json',
+            'Retry-After': String(jail.remainingSeconds),
+          },
+        }
+      );
+      return applySecurityHeaders(res);
+    }
+
+    // 2. Bad Bot & Automated Scraper Defense (if enabled)
+    if (firewallCfg.bot_shield !== false) {
+      const userAgent = req.headers.get('user-agent') || '';
+      const botCheck = detectBadBot(userAgent, pathname);
+      if (botCheck.isBlocked) {
+        recordIpViolation(clientIp, botCheck.reason || 'Bad Bot / Vulnerability Scanner');
+        const res = new NextResponse(
+          JSON.stringify({
+            error: 'Access Denied: Automated Scanner or Bot Detected',
+            reason: botCheck.reason,
+          }),
+          { status: 403, headers: { 'Content-Type': 'application/json' } }
+        );
+        return applySecurityHeaders(res);
       }
-    );
-    return applySecurityHeaders(res);
-  }
+    }
 
-  // 2. Bad Bot & Automated Scraper Defense
-  const userAgent = req.headers.get('user-agent') || '';
-  const botCheck = detectBadBot(userAgent, pathname);
-  if (botCheck.isBlocked) {
-    recordIpViolation(clientIp, botCheck.reason || 'Bad Bot / Vulnerability Scanner');
-    const res = new NextResponse(
-      JSON.stringify({
-        error: 'Access Denied: Automated Scanner or Bot Detected',
-        reason: botCheck.reason,
-      }),
-      { status: 403, headers: { 'Content-Type': 'application/json' } }
-    );
-    return applySecurityHeaders(res);
-  }
+    // 3. Path Traversal & Exploit Probe Blocker
+    const probeCheck = detectExploitProbe(req.url);
+    if (probeCheck.isMalicious) {
+      recordIpViolation(clientIp, `Exploit Probe: ${probeCheck.matchedPattern}`);
+      const res = new NextResponse(
+        JSON.stringify({
+          error: 'Access Denied: Malicious Request Pattern Detected',
+          pattern: probeCheck.matchedPattern,
+        }),
+        { status: 400, headers: { 'Content-Type': 'application/json' } }
+      );
+      return applySecurityHeaders(res);
+    }
 
-  // 3. Path Traversal & Exploit Probe Blocker
-  const probeCheck = detectExploitProbe(req.url);
-  if (probeCheck.isMalicious) {
-    recordIpViolation(clientIp, `Exploit Probe: ${probeCheck.matchedPattern}`);
-    const res = new NextResponse(
-      JSON.stringify({
-        error: 'Access Denied: Malicious Request Pattern Detected',
-        pattern: probeCheck.matchedPattern,
-      }),
-      { status: 400, headers: { 'Content-Type': 'application/json' } }
-    );
-    return applySecurityHeaders(res);
-  }
+    // 4. Geo-Defense & Country Origin Shield
+    const country = getGeoCountry(req);
+    const geoCheck = isGeoAllowed(country, firewallCfg.geo_mode);
+    if (!geoCheck.allowed) {
+      const isHtml = req.headers.get('accept')?.includes('text/html') && !pathname.startsWith('/api/');
+      if (isHtml) {
+        const countryFlag = country === 'JP' ? '🇯🇵' : country === 'US' ? '🇺🇸' : '🌐';
+        const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Access Restricted — IIIT Bhagalpur AMS</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #0f172a; color: #f8fafc; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 20px; box-sizing: border-box; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 16px; padding: 36px 32px; max-width: 480px; width: 100%; text-align: center; box-shadow: 0 25px 50px -12px rgba(0,0,0,0.5); }
+    .icon { font-size: 48px; margin-bottom: 16px; }
+    h1 { font-size: 20px; margin: 0 0 8px 0; color: #ef4444; font-weight: 700; }
+    p { font-size: 14px; color: #94a3b8; line-height: 1.6; margin: 0 0 20px 0; }
+    .badge { display: inline-block; background: #334155; color: #cbd5e1; padding: 6px 14px; border-radius: 9999px; font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-weight: 600; margin-bottom: 24px; border: 1px solid #475569; }
+    .footer { font-size: 11px; color: #64748b; border-top: 1px solid #334155; padding-top: 16px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="icon">🌍🔒</div>
+    <h1>Geographic Access Restricted</h1>
+    <p>This campus portal is currently operating in <strong>India-Only Security Mode</strong>. Access from international networks (${country}) is restricted under campus cybersecurity policy.</p>
+    <div class="badge">Detected Origin: ${country} ${countryFlag} • ProxyShield Protected</div>
+    <div class="footer">IIIT Bhagalpur Attendance Management System • Security Perimeter</div>
+  </div>
+</body>
+</html>`;
+        const res = new NextResponse(html, {
+          status: 403,
+          headers: { 'Content-Type': 'text/html; charset=utf-8' },
+        });
+        return applySecurityHeaders(res);
+      }
 
-  // 4. Geo-Defense & Country Origin Shield
-  const country = getGeoCountry(req);
-  const geoCheck = isGeoAllowed(country);
-  if (!geoCheck.allowed) {
-    const res = new NextResponse(
-      JSON.stringify({
-        error: 'Access Denied: Geographic Security Policy',
-        reason: geoCheck.reason,
-      }),
-      { status: 403, headers: { 'Content-Type': 'application/json' } }
-    );
-    return applySecurityHeaders(res);
+      const res = new NextResponse(
+        JSON.stringify({
+          error: 'Access Denied: Geographic Security Policy',
+          reason: geoCheck.reason,
+          country,
+        }),
+        { status: 403, headers: { 'Content-Type': 'application/json' } }
+      );
+      return applySecurityHeaders(res);
+    }
   }
 
   // 5. Multi-Tiered DDoS & Brute-Force Rate Limiting
